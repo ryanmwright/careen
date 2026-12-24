@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/ryanmwright/careen/internal/contract"
+	"github.com/ryanmwright/careen/internal/execx"
 	"github.com/ryanmwright/careen/internal/inventory"
 	"github.com/ryanmwright/careen/internal/probe"
 	"github.com/ryanmwright/careen/internal/sshx"
@@ -221,5 +222,38 @@ func TestDeployUnreachableHostIsNotBuilt(t *testing.T) {
 	}
 	if !slices.Equal(steps, []string{"connect"}) {
 		t.Errorf("db1's error events have steps %v, want [connect]", steps)
+	}
+}
+
+func TestDeployRecordsEachHostsSteps(t *testing.T) {
+	f := &fakeFleet{unreachable: map[string]bool{"db1": true}}
+	opts := f.options()
+	opts.Timings = &execx.Timings{}
+	f.deploy(t, opts, deployHost("web1", "10.0.0.21"), deployHost("db1", "10.0.0.22"))
+
+	got := map[string][]string{}
+	for _, it := range opts.Timings.Items() {
+		if !it.Phase {
+			t.Errorf("%q isn't recorded as a step", it.What)
+		}
+		host, step, _ := strings.Cut(it.What, ": deploy: ")
+		got[host] = append(got[host], step)
+	}
+	// Each host's steps in the order they ran; an unreachable host has only
+	// the connect that failed.
+	if want := []string{"connect", "build", "copy", "activate", "probe"}; !slices.Equal(got["web1"], want) {
+		t.Errorf("web1's steps = %v, want %v", got["web1"], want)
+	}
+	if want := []string{"connect"}; !slices.Equal(got["db1"], want) {
+		t.Errorf("db1's steps = %v, want %v", got["db1"], want)
+	}
+	if len(got) != 2 {
+		t.Errorf("steps = %v", got)
+	}
+
+	// Without Timings nothing is recorded and nothing breaks.
+	f = &fakeFleet{}
+	if _, err := f.deploy(t, f.options(), deployHost("web1", "10.0.0.21")); err != nil {
+		t.Fatal(err)
 	}
 }

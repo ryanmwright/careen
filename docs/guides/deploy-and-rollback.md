@@ -31,6 +31,18 @@ switch at once; the machine careen runs on always goes last, on its own.
 careen connects to a host before it builds for it, so a host that can't be reached fails at once
 (step `connect`) without the time its build would take, and the other hosts carry on.
 
+## Where the time goes
+
+```console
+$ careen deploy --all --timings
+```
+
+`--timings` ends the run (or `--plan`) with a list of each host's steps (`connect`, `build`,
+`copy`, `activate`, and `probe`, the look at what a reboot would change) and of every `nix` and
+`ssh` command, leaving out anything faster than a tenth of a second and adding up repeats. A step
+is listed whether it worked or not, so the list also shows how long an unreachable host took to
+fail. The list goes to stderr and isn't printed with `--json`.
+
 !!! note "Trusted users"
     careen copies unsigned store paths, so its SSH user must be a trusted Nix user on every
     host (`nix.settings.trusted-users`).

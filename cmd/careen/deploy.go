@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"io"
+	"os"
 	"slices"
 	"strings"
 	"text/tabwriter"
@@ -16,13 +17,14 @@ import (
 	"github.com/ryanmwright/careen/internal/format"
 	"github.com/ryanmwright/careen/internal/inventory"
 	"github.com/ryanmwright/careen/internal/reboot"
+	"github.com/ryanmwright/careen/internal/sshx"
 )
 
 func newDeployCmd(g *globalFlags) *cobra.Command {
 	var (
-		all, planOnly, yes bool
-		opts               actions.DeployOptions
-		rf                 rebootFlags
+		all, planOnly, yes, timings bool
+		opts                        actions.DeployOptions
+		rf                          rebootFlags
 	)
 	cmd := &cobra.Command{
 		Use:   "deploy",
@@ -55,8 +57,13 @@ with --only.`,
 				return err
 			}
 			opts.Rolling = rolling
+			if timings && !g.json {
+				defer printTimings(os.Stderr, g.timings)
+			}
+			opts.Timings, opts.Run = g.timings, g.timings.Wrap(execx.Run)
+			sshx.Observe(g.timings.Add)
 
-			inv, err := inventory.Load(ctx, execx.Run, g.flake, true)
+			inv, err := inventory.Load(ctx, g.timings.Wrap(execx.Run), g.flake, true)
 			if err != nil {
 				return err
 			}
@@ -101,6 +108,7 @@ with --only.`,
 	f.StringVar(&opts.As, "as", "", "connect as this user instead of the inventory's (a first deploy from a generic image)")
 	f.BoolVar(&planOnly, "plan", false, "show what would be deployed and stop")
 	f.BoolVar(&yes, "yes", false, "don't ask for confirmation")
+	f.BoolVar(&timings, "timings", false, "afterwards, list how long each host's steps and each nix and ssh command took")
 	f.BoolVar(&opts.AllowDirty, "allow-dirty", false, "deploy from a flake with uncommitted changes")
 	f.IntVar(&opts.Parallel, "parallel", 4, "hosts to build and switch at once")
 	f.DurationVar(&opts.Watchdog, "rollback-after", 5*time.Minute, "a host rolls back by itself unless careen confirms it within this time (0 turns it off)")

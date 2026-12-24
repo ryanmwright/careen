@@ -39,6 +39,8 @@ type DeployOptions struct {
 	Rolling Rolling
 	// Run runs the build's nix commands; execx.Run when nil.
 	Run execx.Runner
+	// Timings, when set, gets how long each step of each host's deploy took.
+	Timings *execx.Timings
 
 	// conn and probe replace Conn and the real prober, for tests.
 	conn  func(h inventory.Host, fresh bool) sshx.Host
@@ -277,9 +279,18 @@ func deployOne(ctx context.Context, em *contract.Emitter, ref string, h inventor
 		return res
 	}
 
+	// A step is timed whether or not it worked: how long a host took to
+	// fail is as useful as how long it took to deploy.
+	timed := func(step string, start time.Time) {
+		d.Timings.AddPhase(h.Name+": deploy: "+step, time.Since(start))
+	}
+
 	conn := d.conn(h, false)
 	progress("connect", "connecting")
-	if _, err := activate.GetState(ctx, conn); err != nil {
+	start := time.Now()
+	_, err := activate.GetState(ctx, conn)
+	timed("connect", start)
+	if err != nil {
 		return fail("connect", err)
 	}
 
@@ -287,14 +298,26 @@ func deployOne(ctx context.Context, em *contract.Emitter, ref string, h inventor
 	if !IsLocal(h) {
 		job.Dest = build.HostStore(h)
 	}
-	path, err := build.Build(ctx, d.Run, ref, job, progress)
+	// Build reports "copy" when it goes from building to copying.
+	start = time.Now()
+	step := "build"
+	path, err := build.Build(ctx, d.Run, ref, job, func(s, msg string) {
+		if s == "copy" {
+			timed(step, start)
+			step, start = "copy", time.Now()
+		}
+		progress(s, msg)
+	})
+	timed(step, start)
 	if err != nil {
 		return fail("build", err)
 	}
 
 	o := opts
 	o.Operation = h.Operation
+	start = time.Now()
 	act, err := activate.Activate(ctx, conn, d.conn(h, true), path, o, progress)
+	timed("activate", start)
 	res.Activate = &act
 	res.Status = act.Status
 	if err != nil {
@@ -306,7 +329,10 @@ func deployOne(ctx context.Context, em *contract.Emitter, ref string, h inventor
 	progress("done", act.Status)
 
 	// What a reboot would change, and the baseline for its health check.
-	if r, err := d.probe(ctx, h); err == nil {
+	start = time.Now()
+	r, err := d.probe(ctx, h)
+	timed("probe", start)
+	if err == nil {
 		res.RebootPending = orEmpty(r.RebootReasons())
 		res.failedUnits = r.FailedUnits
 	} else if act.Status == activate.Staged {

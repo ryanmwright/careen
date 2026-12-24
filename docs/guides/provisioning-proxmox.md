@@ -114,7 +114,9 @@ it stopped.
 and with `--repo` or `CAREEN_REPO` set warns when your checkout has commits that commit lacks,
 since careen builds what the remote has. Each step of a host says how long it took, and
 `--timings` ends the run (or `--plan`) with a list of the steps and of every `nix`, `tofu` and `ssh`
-command that took over a tenth of a second (repeats added up), to show where a slow `up` went.
+command that took over a tenth of a second (repeats added up), to show where a slow `up` went. The
+list breaks a host's deploy down as [`deploy --timings`](deploy-and-rollback.md#where-the-time-goes)
+does.
 
 ### Without a guest agent
 
