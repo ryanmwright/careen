@@ -28,6 +28,9 @@ Each host's `buildOn` decides where its system is built:
 `--build-on` and `--builder` override it for one run. Up to `--parallel` hosts (4) build and
 switch at once; the machine careen runs on always goes last, on its own.
 
+careen connects to a host before it builds for it, so a host that can't be reached fails at once
+(step `connect`) without the time its build would take, and the other hosts carry on.
+
 !!! note "Trusted users"
     careen copies unsigned store paths, so its SSH user must be a trusted Nix user on every
     host (`nix.settings.trusted-users`).
