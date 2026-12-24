@@ -455,6 +455,7 @@ func upOne(ctx context.Context, em *contract.Emitter, p *MachinePlan, ps *Provis
 	r.FirstDeploy = first
 	opts := o.Deploy
 	opts.Parallel = 1
+	opts.Timings = o.Timings
 	hc := h
 	if first {
 		em.Progress(h.Name, "deploy", "first deploy over the generic image: as a boot entry, then a reboot")

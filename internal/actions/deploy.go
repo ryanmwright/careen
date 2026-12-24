@@ -14,6 +14,7 @@ import (
 	"github.com/ryanmwright/careen/internal/inventory"
 	"github.com/ryanmwright/careen/internal/probe"
 	"github.com/ryanmwright/careen/internal/reboot"
+	"github.com/ryanmwright/careen/internal/sshx"
 )
 
 const DeployPlanSchema = "careen.deploy.plan/v1"
@@ -38,6 +39,12 @@ type DeployOptions struct {
 	Rolling Rolling
 	// Run runs the build's nix commands; execx.Run when nil.
 	Run execx.Runner
+	// Timings, when set, gets how long each step of each host's deploy took.
+	Timings *execx.Timings
+
+	// conn and probe replace Conn and the real prober, for tests.
+	conn  func(h inventory.Host, fresh bool) sshx.Host
+	probe func(ctx context.Context, h inventory.Host) (*probe.Result, error)
 }
 
 // DeployPlan is what Deploy will do; its JSON form is careen.deploy.plan/v1.
@@ -169,7 +176,7 @@ type DeployDone struct {
 func Deploy(ctx context.Context, em *contract.Emitter, p *DeployPlan, onDone func(DeployDone)) (DeployDone, error) {
 	em.Started("deploy", p)
 	opts := activate.Options{Operation: "switch", Watchdog: p.opts.Watchdog, HealthTimeout: p.opts.HealthTimeout, Settle: p.opts.Settle}
-	done := DeployDone{Hosts: deployAll(ctx, em, p.ref, p.targets, opts, p.opts.Parallel, p.opts.Run)}
+	done := DeployDone{Hosts: deployAll(ctx, em, p.ref, p.targets, opts, p.opts)}
 	finish := func() {
 		em.Done(done)
 		if onDone != nil {
@@ -223,9 +230,18 @@ func Deploy(ctx context.Context, em *contract.Emitter, p *DeployPlan, onDone fun
 
 // deployAll builds and switches hosts, parallel except the local machine,
 // which goes alone at the end.
-func deployAll(ctx context.Context, em *contract.Emitter, ref string, hosts []inventory.Host, opts activate.Options, parallel int, run execx.Runner) []DeployResult {
+func deployAll(ctx context.Context, em *contract.Emitter, ref string, hosts []inventory.Host, opts activate.Options, d DeployOptions) []DeployResult {
+	if d.Run == nil {
+		d.Run = execx.Run
+	}
+	if d.conn == nil {
+		d.conn = Conn
+	}
+	if d.probe == nil {
+		d.probe = probe.New().Probe
+	}
 	results := make([]DeployResult, len(hosts))
-	sem := make(chan struct{}, max(parallel, 1))
+	sem := make(chan struct{}, max(d.Parallel, 1))
 	var wg sync.WaitGroup
 	for i, h := range hosts {
 		if IsLocal(h) {
@@ -234,19 +250,22 @@ func deployAll(ctx context.Context, em *contract.Emitter, ref string, hosts []in
 		wg.Go(func() {
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			results[i] = deployOne(ctx, em, ref, h, opts, run)
+			results[i] = deployOne(ctx, em, ref, h, opts, d)
 		})
 	}
 	wg.Wait()
 	for i, h := range hosts {
 		if IsLocal(h) {
-			results[i] = deployOne(ctx, em, ref, h, opts, run)
+			results[i] = deployOne(ctx, em, ref, h, opts, d)
 		}
 	}
 	return results
 }
 
-func deployOne(ctx context.Context, em *contract.Emitter, ref string, h inventory.Host, opts activate.Options, run execx.Runner) DeployResult {
+// deployOne deploys h. d's Run, conn and probe are set. It connects before
+// building, so a host that can't be reached fails without the cost of
+// evaluating and building its system.
+func deployOne(ctx context.Context, em *contract.Emitter, ref string, h inventory.Host, opts activate.Options, d DeployOptions) DeployResult {
 	res := DeployResult{Host: h.Name, RebootPending: []string{}}
 	progress := func(step, msg string) { em.Progress(h.Name, step, "%s", msg) }
 	fail := func(step string, err error) DeployResult {
@@ -260,21 +279,45 @@ func deployOne(ctx context.Context, em *contract.Emitter, ref string, h inventor
 		return res
 	}
 
+	// A step is timed whether or not it worked: how long a host took to
+	// fail is as useful as how long it took to deploy.
+	timed := func(step string, start time.Time) {
+		d.Timings.AddPhase(h.Name+": deploy: "+step, time.Since(start))
+	}
+
+	conn := d.conn(h, false)
+	progress("connect", "connecting")
+	start := time.Now()
+	_, err := activate.GetState(ctx, conn)
+	timed("connect", start)
+	if err != nil {
+		return fail("connect", err)
+	}
+
 	job := build.Job{Host: h, Mode: h.BuildOn, Builder: h.Builder}
 	if !IsLocal(h) {
 		job.Dest = build.HostStore(h)
 	}
-	if run == nil {
-		run = execx.Run
-	}
-	path, err := build.Build(ctx, run, ref, job, progress)
+	// Build reports "copy" when it goes from building to copying.
+	start = time.Now()
+	step := "build"
+	path, err := build.Build(ctx, d.Run, ref, job, func(s, msg string) {
+		if s == "copy" {
+			timed(step, start)
+			step, start = "copy", time.Now()
+		}
+		progress(s, msg)
+	})
+	timed(step, start)
 	if err != nil {
 		return fail("build", err)
 	}
 
 	o := opts
 	o.Operation = h.Operation
-	act, err := activate.Activate(ctx, Conn(h, false), Conn(h, true), path, o, progress)
+	start = time.Now()
+	act, err := activate.Activate(ctx, conn, d.conn(h, true), path, o, progress)
+	timed("activate", start)
 	res.Activate = &act
 	res.Status = act.Status
 	if err != nil {
@@ -286,7 +329,10 @@ func deployOne(ctx context.Context, em *contract.Emitter, ref string, h inventor
 	progress("done", act.Status)
 
 	// What a reboot would change, and the baseline for its health check.
-	if r, err := probe.New().Probe(ctx, h); err == nil {
+	start = time.Now()
+	r, err := d.probe(ctx, h)
+	timed("probe", start)
+	if err == nil {
 		res.RebootPending = orEmpty(r.RebootReasons())
 		res.failedUnits = r.FailedUnits
 	} else if act.Status == activate.Staged {
