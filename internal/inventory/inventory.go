@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/ryanmwright/careen/internal/contract"
 	"github.com/ryanmwright/careen/internal/execx"
@@ -156,7 +157,10 @@ type Inventory struct {
 // against that head rather than a stale one.
 // Evaluating the fleet means evaluating every host's NixOS configuration,
 // which takes seconds, so the result is cached by locked URL; a dirty tree
-// is never cached. The last fleet loaded for ref is also kept, for LoadLast.
+// is never cached. Loads of the same locked URL running at once in this
+// process share one evaluation: the first evaluates, the others wait for it
+// and read the cache. Each still asks Nix for the ref's revision itself.
+// The last fleet loaded for ref is also kept, for LoadLast.
 func Load(ctx context.Context, run execx.Runner, ref string, refresh bool) (*Inventory, error) {
 	if ref == "" {
 		return nil, contract.Usage("no flake given: pass --flake or set CAREEN_FLAKE")
@@ -205,30 +209,48 @@ func Load(ctx context.Context, run execx.Runner, ref string, refresh bool) (*Inv
 		inv.Flake.Revision, inv.Flake.Dirty = strings.TrimSuffix(meta.DirtyRevision, "-dirty"), true
 	}
 
-	out, cached := readCache(locked)
-	if !cached {
-		evalRef := ref
-		if locked != "" {
-			evalRef = locked
-		}
-		if out, err = run(ctx, "nix", "eval", "--json", evalRef+"#fleet"); err != nil {
-			return nil, contract.Failed("inventory", "reading the fleet from %s: %v", ref, err)
-		}
-	}
-	hosts, err := parseFleet(out)
+	out, hosts, err := readFleet(ctx, run, ref, locked)
 	if err != nil {
-		return nil, contract.Failed("inventory", "parsing %s#fleet: %v", ref, err)
+		return nil, err
 	}
 	inv.Hosts = hosts
-	if !cached {
-		writeCache(cachePath(locked), out)
-	}
 	if locked != "" {
 		if b, err := json.Marshal(last{Flake: inv.Flake, Path: inv.Flake.Path, Fleet: out}); err == nil {
 			writeCache(lastPath(ref), b)
 		}
 	}
 	return inv, nil
+}
+
+// evalLocks holds a *sync.Mutex per locked URL whose fleet is being read.
+var evalLocks sync.Map
+
+// readFleet is the `fleet` output at locked, from the cache or else
+// evaluated and cached, and its hosts. Only one evaluation of a locked URL
+// runs at a time; an empty locked (a dirty tree) evaluates ref every time.
+func readFleet(ctx context.Context, run execx.Runner, ref, locked string) ([]byte, []Host, error) {
+	evalRef := ref
+	if locked != "" {
+		evalRef = locked
+		mu, _ := evalLocks.LoadOrStore(locked, new(sync.Mutex))
+		mu.(*sync.Mutex).Lock()
+		defer mu.(*sync.Mutex).Unlock()
+	}
+	out, cached := readCache(locked)
+	if !cached {
+		var err error
+		if out, err = run(ctx, "nix", "eval", "--json", evalRef+"#fleet"); err != nil {
+			return nil, nil, contract.Failed("inventory", "reading the fleet from %s: %v", ref, err)
+		}
+	}
+	hosts, err := parseFleet(out)
+	if err != nil {
+		return nil, nil, contract.Failed("inventory", "parsing %s#fleet: %v", ref, err)
+	}
+	if !cached {
+		writeCache(cachePath(locked), out)
+	}
+	return out, hosts, nil
 }
 
 // parseFleet reads the `fleet` output into hosts sorted by name.

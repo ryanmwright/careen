@@ -5,7 +5,10 @@ import (
 	"errors"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/ryanmwright/careen/internal/contract"
 	"github.com/ryanmwright/careen/internal/execx"
@@ -64,6 +67,51 @@ func TestLoad(t *testing.T) {
 	}
 	if !slices.Equal(f.evalRefs, []string{"git+ssh://example/nix?ref=main&rev=abc123#fleet"}) {
 		t.Errorf("evals = %v", f.evalRefs)
+	}
+}
+
+// Two loads of the same commit at once (the TUI's refresh and an action's
+// dialog) evaluate the fleet once; each still resolves the ref itself.
+func TestLoadConcurrentEvaluatesOnce(t *testing.T) {
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	var evals, metas atomic.Int32
+	resolved := make(chan struct{}, 2)
+	release := make(chan struct{})
+	run := func(_ context.Context, _ string, args ...string) ([]byte, error) {
+		if args[0] == "eval" {
+			evals.Add(1)
+			<-release
+			return []byte(fleetJSON), nil
+		}
+		metas.Add(1)
+		resolved <- struct{}{}
+		return []byte(`{"url":"git+ssh://example/nix?ref=main&rev=abc123","revision":"abc123"}`), nil
+	}
+	var wg sync.WaitGroup
+	errs := make([]error, 2)
+	for i := range errs {
+		wg.Go(func() {
+			inv, err := Load(context.Background(), run, "git+ssh://example/nix?ref=main", true)
+			if err == nil && len(inv.Hosts) != 3 {
+				err = errors.New("wrong hosts")
+			}
+			errs[i] = err
+		})
+	}
+	// Both have resolved the ref; give the second time to reach the
+	// evaluation, where it must wait for the first.
+	<-resolved
+	<-resolved
+	time.Sleep(100 * time.Millisecond)
+	close(release)
+	wg.Wait()
+	for _, err := range errs {
+		if err != nil {
+			t.Error(err)
+		}
+	}
+	if evals.Load() != 1 || metas.Load() != 2 {
+		t.Errorf("evaluated %d times and resolved %d times, want 1 and 2", evals.Load(), metas.Load())
 	}
 }
 
