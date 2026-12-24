@@ -58,6 +58,11 @@ pve = {
 | `token` | Where the API token is in sops: `file` (relative to the flake) and `key`. Encrypt it to the master key only. |
 | `hosts` | Each VM: the `node` it runs on and its `vmid`, plus everything `pve-tofu` renders (cores, memory, disks, network, cloud-init IP). Optionally `guestAgent`, true when the host's own NixOS config runs `qemu-guest-agent`; careen reads the host's `services.qemuGuest.enable` when it's not set (see [Without a guest agent](#without-a-guest-agent)). |
 
+If you build `hosts` from your NixOS configurations, as the [tutorial](../tutorials/proxmox.md)
+does, careen evaluates every host for it after each new commit.
+[Reading the hosts without the option check](../concepts/inventory.md#evaluating-it-faster) makes
+that several times faster, for `pve` as for `fleet`.
+
 **careen never lets OpenTofu reboot a VM.** Next to the rendered config it writes an OpenTofu
 override file, `careen_override.tf.json`, that sets `reboot_after_update = false` on every VM,
 whatever your config says. Applying a change therefore never reboots a running VM behind your
