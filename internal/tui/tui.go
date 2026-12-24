@@ -6,6 +6,7 @@ package tui
 import (
 	"context"
 	"fmt"
+	"maps"
 	"os/exec"
 	"slices"
 	"strings"
@@ -17,6 +18,7 @@ import (
 	"github.com/ryanmwright/careen/internal/contract"
 	"github.com/ryanmwright/careen/internal/inventory"
 	"github.com/ryanmwright/careen/internal/logs"
+	"github.com/ryanmwright/careen/internal/probe"
 	"github.com/ryanmwright/careen/internal/reboot"
 	"github.com/ryanmwright/careen/internal/repo"
 	"github.com/ryanmwright/careen/internal/status"
@@ -107,11 +109,19 @@ type Model struct {
 	interval time.Duration
 	now      func() time.Time
 
-	inv        *inventory.Inventory
-	rep        *status.Report
-	refreshed  time.Time
-	refreshing bool
-	refreshErr error
+	inv *inventory.Inventory
+	// outcomes is each host's last probe, by name. A host of inv without
+	// one hasn't answered yet.
+	outcomes map[string]probe.Outcome
+	rep      *status.Report // the table: inv and outcomes, see rebuild
+	// A refresh loads the flake and probes the hosts side by side. round
+	// numbers it, so what an earlier one still sends is dropped; loading is
+	// its flake load, probing its probe batches still running.
+	round      int
+	loading    bool
+	probing    int
+	refreshed  time.Time // when the last refresh finished
+	refreshErr error     // why its flake load failed
 
 	cursorHost string   // the selected host, kept across refreshes
 	marks      []string // in the order marked
@@ -136,23 +146,32 @@ type Model struct {
 }
 
 // New creates the model. interval is how often the status refreshes.
-// It starts out refreshing: Init loads the status.
+// It starts out in its first refresh: Init starts the flake load.
 func New(be Backend, interval time.Duration) Model {
 	ctx, cancel := context.WithCancel(context.Background())
-	return Model{be: be, ctx: ctx, cancel: cancel, interval: interval, now: time.Now, width: 100, height: 30, extra: newExtraState(), refreshing: true}
+	return Model{be: be, ctx: ctx, cancel: cancel, interval: interval, now: time.Now, width: 100, height: 30, extra: newExtraState(), round: 1, loading: true}
 }
 
 // Messages.
 type (
-	statusMsg struct {
-		inv *inventory.Inventory
-		rep status.Report
-		err error
-		// last: the fleet careen saw last, shown until the refresh lands.
-		last bool
+	// lastMsg is the fleet careen saw last, shown until the flake has loaded.
+	lastMsg struct{ inv *inventory.Inventory }
+	// flakeMsg is a refresh's flake load. (invMsg is an action dialog's.)
+	flakeMsg struct {
+		round int
+		inv   *inventory.Inventory
+		err   error
 	}
-	tickMsg time.Time
-	invMsg  struct {
+	// outcomeMsg is one host's probe; ch is where its batch sends the rest.
+	outcomeMsg struct {
+		round int
+		o     probe.Outcome
+		ch    chan tea.Msg
+	}
+	// probedMsg ends a probe batch.
+	probedMsg struct{ round int }
+	tickMsg   time.Time
+	invMsg    struct {
 		inv *inventory.Inventory
 		err error
 	}
@@ -178,30 +197,120 @@ type (
 	shellMsg    struct{ err error }
 )
 
-// Init shows the fleet careen saw last while the flake is fetched and
-// evaluated, which can take a while after a new commit.
+// Init shows the fleet careen saw last and probes its hosts while the flake
+// is fetched and evaluated, which can take a while after a new commit.
 func (m Model) Init() tea.Cmd {
-	be, ctx := m.be, m.ctx
+	return tea.Batch(m.begin(), tick())
+}
+
+// begin starts the first refresh, which New set up: the last fleet, whose
+// hosts are probed when it arrives, and the flake load.
+func (m Model) begin() tea.Cmd {
+	be := m.be
 	last := func() tea.Msg {
-		inv, rep, ok := be.LastStatus(ctx)
+		inv, ok := be.LastInventory()
 		if !ok {
 			return nil
 		}
-		return statusMsg{inv: inv, rep: rep, last: true}
+		return lastMsg{inv}
 	}
-	return tea.Batch(last, m.refresh(), tick())
+	return tea.Batch(last, m.loadFlake())
 }
 
 func tick() tea.Cmd {
 	return tea.Tick(time.Second, func(t time.Time) tea.Msg { return tickMsg(t) })
 }
 
-func (m Model) refresh() tea.Cmd {
-	be, ctx := m.be, m.ctx
-	return func() tea.Msg {
-		inv, rep, err := be.Status(ctx)
-		return statusMsg{inv: inv, rep: rep, err: err}
+// refreshing reports whether a refresh is under way: its flake load or any
+// of its probes.
+func (m Model) refreshing() bool { return m.loading || m.probing > 0 }
+
+// refresh starts a new refresh: the flake load and, without waiting for
+// it, a probe of the hosts the model already has. Whatever an earlier
+// refresh still sends is dropped from here on.
+func (m *Model) refresh() tea.Cmd {
+	m.round++
+	m.loading, m.probing = true, 0
+	var hosts []inventory.Host
+	if m.inv != nil {
+		hosts = m.inv.Hosts
 	}
+	return tea.Batch(m.loadFlake(), m.probe(hosts))
+}
+
+func (m Model) loadFlake() tea.Cmd {
+	be, ctx, round := m.be, m.ctx, m.round
+	return func() tea.Msg {
+		inv, err := be.Inventory(ctx)
+		return flakeMsg{round, inv, err}
+	}
+}
+
+// probe probes hosts in the background as part of the current refresh.
+// Each outcome arrives as an outcomeMsg as soon as its host answers, and a
+// probedMsg follows the last.
+func (m *Model) probe(hosts []inventory.Host) tea.Cmd {
+	if len(hosts) == 0 {
+		return nil
+	}
+	m.probing++
+	// Room for every message, so the probes never wait on a refresh that
+	// has been replaced and no longer reads them.
+	ch := make(chan tea.Msg, len(hosts)+1)
+	be, ctx, round := m.be, m.ctx, m.round
+	go func() {
+		be.Probe(ctx, hosts, func(o probe.Outcome) { ch <- outcomeMsg{round, o, ch} })
+		ch <- probedMsg{round}
+	}()
+	return wait(ch)
+}
+
+// setInventory replaces the fleet and returns the hosts that need a probe:
+// those that are new or whose address or user changed. The other hosts
+// keep their outcomes, and hosts that left are dropped.
+func (m *Model) setInventory(inv *inventory.Inventory) []inventory.Host {
+	old := m.inv
+	m.inv = inv
+	outcomes := map[string]probe.Outcome{}
+	var fresh []inventory.Host
+	for _, h := range inv.Hosts {
+		if was, ok := hostIn(old, h.Name); !ok || !sameTarget(was, h) {
+			fresh = append(fresh, h)
+		} else if o, ok := m.outcomes[h.Name]; ok {
+			outcomes[h.Name] = o
+		}
+	}
+	m.outcomes = outcomes
+	m.rebuild()
+	return fresh
+}
+
+// sameTarget reports whether a probe of a also answers for b.
+func sameTarget(a, b inventory.Host) bool { return a.Address == b.Address && a.User == b.User }
+
+// rebuild makes the table from the inventory and the outcomes so far. It's
+// cheap, so it runs whenever either changes.
+func (m *Model) rebuild() {
+	outs := make([]probe.Outcome, len(m.inv.Hosts))
+	for i, h := range m.inv.Hosts {
+		outs[i] = m.outcomes[h.Name] // the zero Outcome: not probed yet
+		outs[i].Host = h
+	}
+	rep := status.Build(m.inv.Flake, outs)
+	m.rep = &rep
+	m.keepSelection()
+}
+
+// finishRefresh records the end of the refresh, if it has ended.
+func (m *Model) finishRefresh() bool {
+	if m.refreshing() {
+		return false
+	}
+	if m.inv != nil {
+		m.refreshed = m.now()
+		m.loadVulnCache()
+	}
+	return true
 }
 
 // wait reads the next message an action or log stream sent.
@@ -223,27 +332,50 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case tickMsg:
 		var cmd tea.Cmd
-		if !m.refreshing && m.now().Sub(m.refreshed) >= m.interval {
-			m.refreshing = true
+		if !m.refreshing() && m.now().Sub(m.refreshed) >= m.interval {
 			cmd = m.refresh()
 		}
 		return m, tea.Batch(cmd, tick())
 
-	case statusMsg:
-		if msg.last {
-			if m.rep == nil {
-				m.inv, m.rep, m.refreshed = msg.inv, &msg.rep, m.now()
-				m.keepSelection()
-				m.loadVulnCache()
-			}
+	case lastMsg:
+		if m.inv != nil {
 			return m, nil
 		}
-		m.refreshing = false
+		return m, m.probe(m.setInventory(msg.inv))
+
+	case flakeMsg:
+		if msg.round != m.round {
+			return m, nil
+		}
+		m.loading = false
 		m.refreshErr = msg.err
+		var cmd tea.Cmd
 		if msg.err == nil {
-			m.inv, m.rep, m.refreshed = msg.inv, &msg.rep, m.now()
-			m.keepSelection()
+			// A new revision alone only changes drift; just the hosts the
+			// running probes don't cover are probed.
+			cmd = m.probe(m.setInventory(msg.inv))
+		}
+		if !m.finishRefresh() && msg.err == nil {
 			m.loadVulnCache()
+		}
+		return m, cmd
+
+	case outcomeMsg:
+		if msg.round != m.round {
+			return m, nil
+		}
+		// The flake load may have dropped or moved the host meanwhile.
+		if h, ok := m.host(msg.o.Host.Name); ok && sameTarget(h, msg.o.Host) {
+			m.outcomes = maps.Clone(m.outcomes)
+			m.outcomes[h.Name] = msg.o
+			m.rebuild()
+		}
+		return m, wait(msg.ch)
+
+	case probedMsg:
+		if msg.round == m.round {
+			m.probing--
+			m.finishRefresh()
 		}
 		return m, nil
 
@@ -286,14 +418,14 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			w := &m.onboard.wiz
 			w.status, w.stage, w.err = msg.add, wizFinished, msg.err
 		}
-		m.refreshing = true
+		refresh := m.refresh()
 		switch m.mode {
 		case modeKeys:
-			return m, tea.Batch(m.refresh(), m.loadKeys())
+			return m, tea.Batch(refresh, m.loadKeys())
 		case modeSecrets:
-			return m, tea.Batch(m.refresh(), m.loadSecrets())
+			return m, tea.Batch(refresh, m.loadSecrets())
 		}
-		return m, m.refresh()
+		return m, refresh
 
 	case sudoMsg:
 		if msg.err != nil {
@@ -361,15 +493,18 @@ func (m Model) current() (status.Row, bool) {
 	return rows[m.cursor()], true
 }
 
-func (m Model) host(name string) (inventory.Host, bool) {
-	if m.inv == nil {
+func (m Model) host(name string) (inventory.Host, bool) { return hostIn(m.inv, name) }
+
+// hostIn is the host called name in inv, which may be nil.
+func hostIn(inv *inventory.Inventory, name string) (inventory.Host, bool) {
+	if inv == nil {
 		return inventory.Host{}, false
 	}
-	i := slices.IndexFunc(m.inv.Hosts, func(h inventory.Host) bool { return h.Name == name })
+	i := slices.IndexFunc(inv.Hosts, func(h inventory.Host) bool { return h.Name == name })
 	if i < 0 {
 		return inventory.Host{}, false
 	}
-	return m.inv.Hosts[i], true
+	return inv.Hosts[i], true
 }
 
 // keepSelection holds the cursor and marks on the same hosts across a
@@ -490,8 +625,7 @@ func (m Model) key(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case "A":
 		m.marks = nil
 	case "g":
-		if !m.refreshing {
-			m.refreshing = true
+		if !m.refreshing() {
 			return m, m.refresh()
 		}
 	case "d", "r", "b", "G", "x":

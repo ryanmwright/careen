@@ -29,6 +29,14 @@ func TestDrift(t *testing.T) {
 	}
 }
 
+// A host that hasn't been probed yet has neither a state nor an error.
+func TestBuildNotProbedYet(t *testing.T) {
+	rep := Build(inventory.Flake{Revision: "abc"}, []probe.Outcome{{Host: inventory.Host{Name: "web1", Address: "10.0.0.21"}}})
+	if r := rep.Hosts[0]; r.Host != "web1" || r.Address != "10.0.0.21" || r.State != nil || r.Error != nil {
+		t.Errorf("row = %+v", r)
+	}
+}
+
 func TestBuildGolden(t *testing.T) {
 	flake := inventory.Flake{Ref: "git+ssh://example/nix?ref=main", Revision: "3c1e9a0b7d2f4e6a8c0b1d3f5a7c9e1b2d4f6a8c"}
 	switched := time.Date(2026, 10, 8, 14, 2, 0, 0, time.UTC)

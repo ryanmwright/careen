@@ -103,7 +103,7 @@ func (m Model) header() string {
 	s := styleTitle.Render("careen") + "  " + format.FlakeLine(m.rep.Flake)
 	age := m.now().Sub(m.refreshed).Truncate(time.Second)
 	switch {
-	case m.refreshing:
+	case m.refreshing():
 		s += styleFaint.Render("  refreshing…")
 	case age > 2*m.interval:
 		s += "  " + styleWarn.Render(fmt.Sprintf("stale: last update %s ago", age))
@@ -129,6 +129,12 @@ func (m Model) table() []string {
 		if r.Error != nil {
 			rows = append(rows, []string{mark, r.Host, r.Error.Code + ": " + r.Error.Message})
 			styles = append(styles, []lipgloss.Style{{}, {}, styleErr})
+			continue
+		}
+		if r.State == nil {
+			// In the inventory, but its first probe hasn't answered yet.
+			rows = append(rows, []string{mark, r.Host, "probing…"})
+			styles = append(styles, []lipgloss.Style{{}, {}, styleFaint})
 			continue
 		}
 		rows = append(rows, []string{
@@ -196,6 +202,9 @@ func (m Model) detail() []string {
 	lines := []string{styleSection.Render("HOST "+r.Host) + styleFaint.Render("  "+r.Address)}
 	if r.Error != nil {
 		return append(lines, styleErr.Render(r.Error.Code+": "+r.Error.Message))
+	}
+	if r.State == nil {
+		return append(lines, styleFaint.Render("probing…"))
 	}
 	rev := format.Revision(r.State) + " (" + r.Drift
 	if m.rep != nil && r.Drift != status.DriftCurrent {
