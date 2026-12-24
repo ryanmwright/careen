@@ -10,10 +10,17 @@ pane for the selected host, and runs every action from the keyboard. Each dialog
 plan `--plan` prints, and actions run the same code as the commands, so anything you do here you
 can also script.
 
-On start the TUI probes the hosts of the fleet it loaded last, so the table shows at once, and marks
-it *refreshing…* until the flake has been fetched and evaluated. Until then, drift is measured against
-the commit it saw last. After a new commit, especially one that changes `flake.lock`, that
-evaluation can take a while.
+Each row updates as soon as its host answers. A host that is unreachable or slow to answer holds
+back only its own row, never the others; a host that hasn't answered yet shows *probing…*.
+
+On start the TUI probes the hosts of the fleet it loaded last, so the table shows at once. Every
+refresh, the first included, probes the hosts and fetches and evaluates the flake at the same time,
+and the header says *refreshing…* until both are done. While the flake is still loading, drift is
+measured against the commit the TUI saw last; after a new commit, especially one that changes
+`flake.lock`, that evaluation can take a while, and the rows keep updating meanwhile. When the
+flake has loaded, hosts that are new to it (or whose address or user changed) are probed and hosts
+that left it disappear. If the flake can't be loaded, the header says *refresh failed* and the
+hosts already known are still probed.
 
 ## Keys
 

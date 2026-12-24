@@ -2,6 +2,7 @@ package tui
 
 import (
 	"context"
+	"errors"
 	"os/exec"
 	"slices"
 	"strings"
@@ -19,21 +20,24 @@ import (
 	"github.com/ryanmwright/careen/internal/probe"
 	"github.com/ryanmwright/careen/internal/reboot"
 	"github.com/ryanmwright/careen/internal/repo"
-	"github.com/ryanmwright/careen/internal/status"
 	"github.com/ryanmwright/careen/internal/vulns"
 )
 
 // fakeBackend serves a fixed fleet and records what it was asked to do.
 type fakeBackend struct {
 	mu       sync.Mutex
-	inv      *inventory.Inventory
-	rep      status.Report
+	inv      *inventory.Inventory     // what Inventory serves
+	invErr   error                    // or fails with
+	invGate  chan struct{}            // Inventory waits on it, when set
+	loads    int                      // Inventory calls
+	last     *inventory.Inventory     // what LastInventory serves, when set
+	answers  map[string]probe.Outcome // each host's probe, by name
+	hold     map[string]chan struct{} // a host's probe waits on its channel
+	probed   map[string]int           // probes per host
 	deployed [][]string
 	release  chan struct{} // Deploy waits on it, when set
 	execs    []string
 	cached   *vulns.Report
-	statuses int                  // Status calls
-	last     *inventory.Inventory // what LastStatus serves, when set
 }
 
 func newFake() *fakeBackend {
@@ -44,42 +48,71 @@ func newFake() *fakeBackend {
 		Flake: inventory.Flake{Ref: "git+ssh://x/nix", Revision: "e9f1c070000", Locked: "git+ssh://x/nix?rev=e9f1c070000"},
 		Hosts: []inventory.Host{h("app1", true, "auto"), h("mgr", false, "manual"), h("app3", true, "auto")},
 	}
-	st := func(rev string, pending bool, failed ...string) *status.State {
-		s := &status.State{Revision: rev, System: "/nix/store/sys-" + rev, Drift: status.DriftDiffers, RebootReasons: []string{}, SystemState: "running", FailedUnits: failed, UptimeSeconds: 3600}
-		if rev == "e9f1c070000" {
-			s.Drift = status.DriftCurrent
-		}
+	res := func(rev string, pending bool, failed ...string) *probe.Result {
+		r := &probe.Result{ConfigRevision: rev, CurrentSystem: "/nix/store/sys-" + rev, SystemState: "running", FailedUnits: failed, Uptime: time.Hour,
+			Booted: map[string]string{"kernel": "/nix/store/k1"}, Current: map[string]string{"kernel": "/nix/store/k1"}}
 		if pending {
-			s.RebootPending, s.RebootReasons = true, []string{"kernel"}
+			r.Current["kernel"] = "/nix/store/k2"
 		}
 		if len(failed) > 0 {
-			s.SystemState = "degraded"
+			r.SystemState = "degraded"
 		}
-		return s
+		return r
 	}
-	rep := status.Report{Flake: inv.Flake, Hosts: []status.Row{
-		{Host: "app1", Address: "app1.lan", State: st("b72d6a1", false)},
-		{Host: "mgr", Address: "mgr.lan", State: st("e9f1c070000", true, "nginx.service")},
-		{Host: "app3", Address: "app3.lan", Error: &contract.Error{Code: "unreachable", Message: "no route to host"}},
+	return &fakeBackend{inv: inv, probed: map[string]int{}, hold: map[string]chan struct{}{}, answers: map[string]probe.Outcome{
+		"app1": {Result: res("b72d6a1", false)},
+		"mgr":  {Result: res("e9f1c070000", true, "nginx.service")},
+		"app3": {Err: &contract.Error{Code: "unreachable", Message: "no route to host"}},
 	}}
-	return &fakeBackend{inv: inv, rep: rep}
 }
 
-func (f *fakeBackend) Status(context.Context) (*inventory.Inventory, status.Report, error) {
+func (f *fakeBackend) LastInventory() (*inventory.Inventory, bool) { return f.last, f.last != nil }
+func (f *fakeBackend) Inventory(context.Context) (*inventory.Inventory, error) {
 	f.mu.Lock()
-	f.statuses++
+	f.loads++
+	inv, err, gate := f.inv, f.invErr, f.invGate
 	f.mu.Unlock()
-	return f.inv, f.rep, nil
-}
-func (f *fakeBackend) LastStatus(context.Context) (*inventory.Inventory, status.Report, bool) {
-	if f.last == nil {
-		return nil, status.Report{}, false
+	if gate != nil {
+		<-gate
 	}
-	rep := f.rep
-	rep.Flake = f.last.Flake
-	return f.last, rep, true
+	return inv, err
 }
-func (f *fakeBackend) Inventory(context.Context) (*inventory.Inventory, error) { return f.inv, nil }
+
+// Probe answers for every host at once, like the real prober; a host in
+// hold answers when its channel is closed. A host without an answer is up.
+func (f *fakeBackend) Probe(_ context.Context, hosts []inventory.Host, fn func(probe.Outcome)) {
+	var wg sync.WaitGroup
+	for _, h := range hosts {
+		wg.Go(func() {
+			f.mu.Lock()
+			f.probed[h.Name]++
+			o, ok := f.answers[h.Name]
+			gate := f.hold[h.Name]
+			f.mu.Unlock()
+			if !ok {
+				o.Result = &probe.Result{SystemState: "running"}
+			}
+			if gate != nil {
+				<-gate
+			}
+			o.Host = h
+			fn(o)
+		})
+	}
+	wg.Wait()
+}
+
+// probes is how often each of hosts was probed.
+func (f *fakeBackend) probes(hosts ...string) []int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]int, len(hosts))
+	for i, h := range hosts {
+		out[i] = f.probed[h]
+	}
+	return out
+}
+
 func (f *fakeBackend) PlanDeploy(inv *inventory.Inventory, only []string, mode string, self bool) (*actions.DeployPlan, error) {
 	return actions.PlanDeploy(inv, inventory.Selector{Only: only}, actions.DeployOptions{Reboot: mode, RebootSelf: self})
 }
@@ -251,54 +284,186 @@ func press(t *testing.T, m Model, keys ...string) Model {
 
 func screen(m Model) string { return ansi.Strip(m.render()) }
 
+// feed runs cmd and gives m what it produces, as run does for a message.
+func feed(t *testing.T, m Model, cmd tea.Cmd) Model {
+	t.Helper()
+	for _, msg := range drain(cmd) {
+		m = run(t, m, msg)
+	}
+	return m
+}
+
+// loaded is the model after its first refresh, as far as that gets without
+// waiting: a flake load or a probe the fake holds back stays in pending.
 func loaded(t *testing.T, be Backend) Model {
 	t.Helper()
 	pending = nil
 	m := New(be, 30*time.Second)
 	m.width, m.height = 140, 40
-	return run(t, m, m.refresh()())
+	return feed(t, m, m.begin())
 }
 
-// The tick after Init mustn't start a second load while the first runs.
+// tableRow is host's line of the table on screen s.
+func tableRow(s, host string) string {
+	for _, l := range strings.Split(s, "\n") {
+		if f := strings.Fields(l); len(f) > 1 && (f[0] == host || f[1] == host) && f[0] != "HOST" {
+			return l
+		}
+	}
+	return ""
+}
+
+// The tick after Init mustn't start a second load while the first runs,
+// and the start probes each host once.
 func TestStartLoadsOnce(t *testing.T) {
 	pending = nil
 	f := newFake()
 	m := New(f, 30*time.Second)
 	m = run(t, m, tickMsg(time.Now()))
-	m = run(t, m, m.refresh()())
-	if f.statuses != 1 {
-		t.Errorf("Status called %d times, want 1", f.statuses)
+	m = feed(t, m, m.begin())
+	if f.loads != 1 || !slices.Equal(f.probes("app1", "mgr", "app3"), []int{1, 1, 1}) {
+		t.Errorf("%d flake loads, probes %v; want 1 and one each", f.loads, f.probes("app1", "mgr", "app3"))
 	}
 	if !strings.Contains(screen(m), "updated") {
 		t.Errorf("header after load:\n%s", screen(m))
 	}
 }
 
-// The last fleet shows while the refresh runs, but never replaces it.
+// The last fleet's hosts are probed and shown while the flake still loads.
+// The new revision then only changes drift: no host is probed twice.
 func TestStartShowsLastFleet(t *testing.T) {
-	pending = nil
 	f := newFake()
 	old := *f.inv
 	old.Flake.Revision = "b72d6a1"
 	f.last = &old
-	m := New(f, 30*time.Second)
-	m.width, m.height = 140, 40
-	lastMsg := func() tea.Msg {
-		inv, rep, _ := f.LastStatus(context.Background())
-		return statusMsg{inv: inv, rep: rep, last: true}
-	}
+	f.invGate = make(chan struct{})
 
-	shown := run(t, m, lastMsg())
-	if s := screen(shown); !strings.Contains(s, "@ b72d6a1") || !strings.Contains(s, "refreshing…") {
+	m := loaded(t, f)
+	s := screen(m)
+	if !strings.Contains(s, "@ b72d6a1") || !strings.Contains(s, "refreshing…") {
 		t.Errorf("last fleet:\n%s", s)
 	}
-	shown = run(t, shown, m.refresh()())
-	if s := screen(shown); !strings.Contains(s, "@ e9f1c07") || strings.Contains(s, "refreshing…") {
-		t.Errorf("after refresh:\n%s", s)
+	if !strings.Contains(tableRow(s, "app1"), "current") || !strings.Contains(tableRow(s, "mgr"), "differs") || !strings.Contains(tableRow(s, "app3"), "unreachable") {
+		t.Errorf("rows while the flake loads:\n%s", s)
 	}
-	late := run(t, shown, lastMsg())
+
+	close(f.invGate)
+	m = settle(t, m)
+	s = screen(m)
+	if !strings.Contains(s, "@ e9f1c07") || strings.Contains(s, "refreshing…") || !strings.Contains(s, "updated") {
+		t.Errorf("after the flake load:\n%s", s)
+	}
+	if !strings.Contains(tableRow(s, "app1"), "differs") || !strings.Contains(tableRow(s, "mgr"), "current") {
+		t.Errorf("drift against the new revision:\n%s", s)
+	}
+	if f.loads != 1 || !slices.Equal(f.probes("app1", "mgr", "app3"), []int{1, 1, 1}) {
+		t.Errorf("%d flake loads, probes %v; want 1 and one each", f.loads, f.probes("app1", "mgr", "app3"))
+	}
+	late := run(t, m, lastMsg{&old})
 	if s := screen(late); !strings.Contains(s, "@ e9f1c07") {
-		t.Errorf("late last fleet replaced the refresh:\n%s", s)
+		t.Errorf("late last fleet replaced the flake:\n%s", s)
+	}
+}
+
+// A host that doesn't answer holds back only its own row, which says so.
+func TestSlowHostDoesNotHoldRows(t *testing.T) {
+	f := newFake()
+	f.hold["mgr"] = make(chan struct{})
+	m := loaded(t, f)
+	s := screen(m)
+	if !strings.Contains(tableRow(s, "app1"), "b72d6a1") || !strings.Contains(tableRow(s, "app3"), "unreachable: no route to host") {
+		t.Errorf("rows of the hosts that answered:\n%s", s)
+	}
+	if !strings.Contains(tableRow(s, "mgr"), "probing…") || !strings.Contains(s, "refreshing…") {
+		t.Errorf("row of the host still being probed:\n%s", s)
+	}
+	// Its detail pane and the keys that read a host's state cope too.
+	m = press(t, m, "down", "tab", "space")
+	if s := screen(m); !strings.Contains(s, "HOST mgr") || m.inUnits || !slices.Equal(m.marks, []string{"mgr"}) {
+		t.Errorf("detail of the host still being probed: inUnits=%v marks=%v\n%s", m.inUnits, m.marks, s)
+	}
+	// The refresh isn't over, so a tick doesn't start another, however late.
+	at := time.Now().Add(time.Hour)
+	m.now = func() time.Time { return at }
+	m = run(t, m, tickMsg(at))
+	if f.loads != 1 {
+		t.Errorf("%d flake loads while a probe was running, want 1", f.loads)
+	}
+
+	close(f.hold["mgr"])
+	m = settle(t, m)
+	s = screen(m)
+	if !strings.Contains(tableRow(s, "mgr"), "degraded") || !strings.Contains(s, "needed: kernel") || strings.Contains(s, "probing…") {
+		t.Errorf("after it answered:\n%s", s)
+	}
+	if strings.Contains(s, "refreshing…") || !m.refreshed.Equal(at) {
+		t.Errorf("refresh not finished: refreshed=%v\n%s", m.refreshed, s)
+	}
+}
+
+// A refresh probes the hosts it knows at once; when the flake lands, only
+// hosts that are new or moved are probed, and hosts that left go.
+func TestRefreshFollowsInventory(t *testing.T) {
+	f := newFake()
+	m := loaded(t, f)
+	next := *f.inv
+	next.Hosts = nil
+	for _, h := range f.inv.Hosts {
+		switch h.Name {
+		case "app3":
+			continue
+		case "mgr":
+			h.Address = "10.0.0.21"
+		}
+		next.Hosts = append(next.Hosts, h)
+	}
+	next.Hosts = append(next.Hosts, inventory.Host{Name: "web1", Address: "web1.example", User: "admin", Tags: []string{}})
+	f.inv = &next
+
+	m = press(t, m, "g")
+	s := screen(m)
+	if tableRow(s, "app3") != "" || !strings.Contains(tableRow(s, "web1"), "running") || !strings.Contains(tableRow(s, "mgr"), "degraded") {
+		t.Errorf("table after the inventory changed:\n%s", s)
+	}
+	// app1: at start and in the refresh. app3: the same, before it left.
+	// mgr: once more at its new address. web1: once.
+	if got := f.probes("app1", "app3", "mgr", "web1"); !slices.Equal(got, []int{2, 2, 3, 1}) {
+		t.Errorf("probes of app1, app3, mgr, web1 = %v, want [2 2 3 1]", got)
+	}
+	if h, _ := m.host("mgr"); h.Address != "10.0.0.21" || m.outcomes["mgr"].Host.Address != "10.0.0.21" {
+		t.Errorf("mgr: host %+v, outcome for %s", h, m.outcomes["mgr"].Host.Address)
+	}
+	if strings.Contains(s, "refreshing…") {
+		t.Errorf("still refreshing:\n%s", s)
+	}
+}
+
+// When the flake can't be loaded, the hosts already known are still probed.
+func TestRefreshProbesWhenFlakeFails(t *testing.T) {
+	f := newFake()
+	m := loaded(t, f)
+	f.invErr = errors.New("evaluation failed")
+	f.answers["app1"] = probe.Outcome{Err: &contract.Error{Code: "timeout", Message: "no answer within 15s"}}
+	m = press(t, m, "g")
+	s := screen(m)
+	if !strings.Contains(s, "refresh failed: evaluation failed") || strings.Contains(s, "refreshing…") {
+		t.Errorf("header:\n%s", s)
+	}
+	if !strings.Contains(tableRow(s, "app1"), "timeout: no answer within 15s") {
+		t.Errorf("app1 wasn't probed again:\n%s", s)
+	}
+}
+
+// What a replaced refresh still sends doesn't touch the table.
+func TestOldRoundIsDropped(t *testing.T) {
+	m := loaded(t, newFake())
+	h, _ := m.host("app1")
+	stale := outcomeMsg{round: m.round - 1, o: probe.Outcome{Host: h, Err: &contract.Error{Code: "timeout", Message: "old"}}}
+	m = run(t, m, stale)
+	m = run(t, m, flakeMsg{round: m.round - 1, err: errors.New("old failure")})
+	m = run(t, m, probedMsg{round: m.round - 1})
+	if s := screen(m); strings.Contains(s, "old") || !strings.Contains(tableRow(s, "app1"), "b72d6a1") || m.probing != 0 {
+		t.Errorf("an old round changed the model: probing=%d\n%s", m.probing, s)
 	}
 }
 
@@ -328,8 +493,10 @@ func TestMarksKeepOrderAndSurviveRefresh(t *testing.T) {
 	}
 	// A refresh where app3 left the inventory drops its mark and keeps
 	// the cursor on app1.
-	be.rep.Hosts = slices.DeleteFunc(slices.Clone(be.rep.Hosts), func(r status.Row) bool { return r.Host == "app3" })
-	m = run(t, m, m.refresh()())
+	next := *be.inv
+	next.Hosts = slices.DeleteFunc(slices.Clone(next.Hosts), func(h inventory.Host) bool { return h.Name == "app3" })
+	be.inv = &next
+	m = press(t, m, "g")
 	if !slices.Equal(m.marks, []string{"app1"}) || m.cursorHost != "app1" {
 		t.Errorf("after refresh: marks=%v cursor=%s", m.marks, m.cursorHost)
 	}

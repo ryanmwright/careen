@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -71,6 +72,22 @@ func TestProbeOverSSH(t *testing.T) {
 	}
 	if r.Uptime <= 0 {
 		t.Errorf("uptime = %v", r.Uptime)
+	}
+
+	// ProbeEach reports every host once, with its index in the list.
+	hosts := []inventory.Host{{Name: "web1", Address: sshtest.HostAlias}, {Name: "db1", Address: sshtest.HostAlias}}
+	var mu sync.Mutex
+	got := map[int]string{}
+	p.ProbeEach(context.Background(), hosts, func(i int, o Outcome) {
+		mu.Lock()
+		defer mu.Unlock()
+		if o.Err != nil || o.Result == nil || o.Result.Hostname != want {
+			t.Errorf("host %d: %+v", i, o)
+		}
+		got[i] += o.Host.Name
+	})
+	if len(got) != 2 || got[0] != "web1" || got[1] != "db1" {
+		t.Errorf("ProbeEach outcomes = %v", got)
 	}
 
 	srv.Stop()

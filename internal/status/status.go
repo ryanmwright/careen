@@ -26,7 +26,9 @@ type Report struct {
 	Hosts []Row           `json:"hosts"`
 }
 
-// Row is one host: Error when it couldn't be probed, State otherwise.
+// Row is one host: Error when it couldn't be probed, State otherwise. A row
+// with neither is a host that hasn't been probed yet, which only a live
+// view shows.
 type Row struct {
 	Host    string          `json:"host"`
 	Address string          `json:"address"`
@@ -55,7 +57,8 @@ type State struct {
 	NixOSVersion  string     `json:"nixosVersion,omitempty"`
 }
 
-// Build assembles the report. outcomes are in host order.
+// Build assembles the report. outcomes are in host order; one with neither
+// a result nor an error gives a row with neither State nor Error.
 func Build(flake inventory.Flake, outcomes []probe.Outcome) Report {
 	rep := Report{Header: contract.NewHeader(Schema), Flake: flake, Hosts: []Row{}}
 	for _, o := range outcomes {
@@ -71,6 +74,9 @@ func row(flake inventory.Flake, o probe.Outcome) Row {
 		return r
 	}
 	res := o.Result
+	if res == nil {
+		return r
+	}
 	st := &State{
 		System:        res.CurrentSystem,
 		RebootReasons: res.RebootReasons(),

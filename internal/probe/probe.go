@@ -129,7 +129,8 @@ func New() *Prober {
 	return &Prober{Timeout: 15 * time.Second, Parallel: 16}
 }
 
-// Outcome is one host's probe: a Result or an error.
+// Outcome is one host's probe: a Result or an error. With neither, the host
+// hasn't been probed yet.
 type Outcome struct {
 	Host   inventory.Host
 	Result *Result
@@ -137,28 +138,38 @@ type Outcome struct {
 }
 
 // ProbeAll probes hosts in parallel and returns their outcomes in the same
-// order.
+// order, once every host has answered or failed.
 func (p *Prober) ProbeAll(ctx context.Context, hosts []inventory.Host) []Outcome {
 	out := make([]Outcome, len(hosts))
+	p.ProbeEach(ctx, hosts, func(i int, o Outcome) { out[i] = o })
+	return out
+}
+
+// ProbeEach probes hosts in parallel and calls fn with each host's index in
+// hosts and its outcome as soon as that host has answered or failed, so a
+// slow host doesn't hold back the others. fn is called once per host, on
+// the goroutine that probed it: calls for different hosts can run at the
+// same time, in any order. ProbeEach returns when every call has returned.
+func (p *Prober) ProbeEach(ctx context.Context, hosts []inventory.Host, fn func(i int, o Outcome)) {
 	sem := make(chan struct{}, max(p.Parallel, 1))
 	var wg sync.WaitGroup
 	for i, h := range hosts {
 		wg.Go(func() {
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			out[i] = Outcome{Host: h}
+			o := Outcome{Host: h}
 			r, err := p.Probe(ctx, h)
 			if err != nil {
 				e := contract.ErrorObject(err)
 				e.Host = h.Name
-				out[i].Err = &e
-				return
+				o.Err = &e
+			} else {
+				o.Result = r
 			}
-			out[i].Result = r
+			fn(i, o)
 		})
 	}
 	wg.Wait()
-	return out
 }
 
 // Probe runs the script on one host.

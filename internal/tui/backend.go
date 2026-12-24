@@ -13,21 +13,21 @@ import (
 	"github.com/ryanmwright/careen/internal/logs"
 	"github.com/ryanmwright/careen/internal/probe"
 	"github.com/ryanmwright/careen/internal/repo"
-	"github.com/ryanmwright/careen/internal/status"
 	"github.com/ryanmwright/careen/internal/vulns"
 )
 
 // Backend is everything the TUI does to the fleet. The real one calls the
 // same functions as the CLI commands; tests use a fake.
 type Backend interface {
-	// Status is what `careen status` shows: the inventory and a probe of
-	// every host.
-	Status(ctx context.Context) (*inventory.Inventory, status.Report, error)
-	// LastStatus is Status for the fleet careen loaded last from the flake,
-	// without asking Nix; false if there is none.
-	LastStatus(ctx context.Context) (*inventory.Inventory, status.Report, bool)
+	// LastInventory is the fleet careen loaded last from the flake, without
+	// asking Nix, so it may be behind the flake; false if there is none.
+	LastInventory() (*inventory.Inventory, bool)
 	// Inventory loads the flake fresh, as actions do before planning.
 	Inventory(ctx context.Context) (*inventory.Inventory, error)
+	// Probe probes hosts in parallel and calls fn once per host, as soon as
+	// that host has answered or failed. fn is called from other goroutines,
+	// possibly several at once. Probe returns when every host is done.
+	Probe(ctx context.Context, hosts []inventory.Host, fn func(probe.Outcome))
 	PlanDeploy(inv *inventory.Inventory, only []string, rebootMode string, rebootSelf bool) (*actions.DeployPlan, error)
 	Deploy(ctx context.Context, p *actions.DeployPlan, sink func(contract.Event)) (actions.DeployDone, error)
 	PlanReboot(ctx context.Context, inv *inventory.Inventory, only []string, mode string, self bool) (*actions.RebootPlan, error)
@@ -90,20 +90,12 @@ type real struct{ o Options }
 
 const eventsSchema = "careen.events/v1"
 
-func (r real) Status(ctx context.Context) (*inventory.Inventory, status.Report, error) {
-	inv, err := inventory.Load(ctx, execx.Run, r.o.Flake, true)
-	if err != nil {
-		return nil, status.Report{}, err
-	}
-	return inv, status.Build(inv.Flake, probe.New().ProbeAll(ctx, inv.Hosts)), nil
+func (r real) LastInventory() (*inventory.Inventory, bool) {
+	return inventory.LoadLast(r.o.Flake)
 }
 
-func (r real) LastStatus(ctx context.Context) (*inventory.Inventory, status.Report, bool) {
-	inv, ok := inventory.LoadLast(r.o.Flake)
-	if !ok {
-		return nil, status.Report{}, false
-	}
-	return inv, status.Build(inv.Flake, probe.New().ProbeAll(ctx, inv.Hosts)), true
+func (r real) Probe(ctx context.Context, hosts []inventory.Host, fn func(probe.Outcome)) {
+	probe.New().ProbeEach(ctx, hosts, func(_ int, o probe.Outcome) { fn(o) })
 }
 
 func (r real) Inventory(ctx context.Context) (*inventory.Inventory, error) {
