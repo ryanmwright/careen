@@ -50,6 +50,60 @@ configuration that enables it:
 The defaults in this example are a sensible starting point; they come from your module, not
 from careen.
 
+### Evaluating it faster
+
+Read each host without the module system's check for misspelled options, and `fleet` evaluates
+several times faster on a fleet of full NixOS configurations. It takes two changes to the module
+above:
+
+```nix title="modules/fleet.nix"
+  # 1. One option holding a submodule, instead of options nested under `fleet`.
+  #    Hosts set it exactly as before.
+  flake.nixosModules.fleet = { lib, ... }: {
+    options.fleet = lib.mkOption {
+      default = { };
+      type = lib.types.submodule {
+        options = {
+          enable = lib.mkEnableOption "managing this host with careen";
+          # ... the other options, unchanged
+        };
+      };
+    };
+  };
+
+  # 2. Read each configuration with the check turned off.
+  flake.fleet =
+    let
+      unchecked = c: (c.extendModules { modules = [ { _module.check = false; } ]; }).config;
+    in
+    lib.mapAttrs
+      (_: config: { kind = "nixos"; } // builtins.removeAttrs config.fleet [ "enable" ])
+      (lib.filterAttrs (_: config: config.fleet.enable)
+        (lib.mapAttrs (_: unchecked) self.nixosConfigurations));
+```
+
+Why it helps: reading any value through a configuration's `config` first makes NixOS check that
+every definition in the configuration has an option. That check merges every option NixOS
+declares and creates a `pkgs` for the host, which costs far more than reading the few `fleet`
+values, and it is paid for every host each time the flake's commit changes. The output is the
+same either way.
+
+What changes for misspelled options:
+
+| Misspelling | With the check (the simple module) | Without it (this one) |
+| --- | --- | --- |
+| Under `fleet`, e.g. `fleet.adress` | `fleet` fails to evaluate | The same: a submodule checks its own options |
+| Anywhere else, e.g. `services.opensshh` | `fleet` fails to evaluate, so every careen command fails | `fleet` loads; that host's build fails with Nix's error, in `careen deploy` or `nix flake check` |
+
+Keep the first change if you make the second. With nested options and no check, a misspelled
+`fleet` option would be ignored, and careen would act on the default until that host is next
+built.
+
+`extendModules` is there on any configuration made with `nixpkgs.lib.nixosSystem`. The same two
+changes speed up a [`pve` output](../guides/provisioning-proxmox.md#the-pve-output) built from
+the hosts' configurations. The [examples](../tutorials/index.md) use the simple module, which is
+easier to read and quick enough for a few small hosts.
+
 ## Selecting hosts
 
 Every command takes the same selectors:
@@ -69,11 +123,12 @@ named with it. See [Reboot policy](reboot-policy.md).
 
 ## Caching
 
-Evaluating `fleet` means evaluating every host's NixOS configuration, which takes seconds. careen
-caches the result per locked flake URL in `~/.cache/careen/inventory/`, so a repeated command
-against the same commit doesn't evaluate again. A working tree with uncommitted changes is never
-cached. careen also keeps the fleet it loaded last for each flake reference; the TUI shows it on
-start, while the flake is fetched and evaluated again.
+Evaluating `fleet` means evaluating every host's NixOS configuration, which takes seconds (less
+with [the faster module](#evaluating-it-faster)). careen caches the result per locked flake URL
+in `~/.cache/careen/inventory/`, so a repeated command against the same commit doesn't evaluate
+again. A working tree with uncommitted changes is never cached. careen also keeps the fleet it
+loaded last for each flake reference; the TUI shows it on start, while the flake is fetched and
+evaluated again.
 
 Actions that change hosts, and `status`, ask Nix to re-fetch the flake first (`--refresh`), so
 they always use the head of the branch rather than a copy Nix fetched up to an hour ago.
