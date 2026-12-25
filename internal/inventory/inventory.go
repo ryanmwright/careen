@@ -106,7 +106,9 @@ type Flake struct {
 	// changes; Revision is then its HEAD.
 	Dirty bool `json:"dirty"`
 	// Locked is the ref pinned to Revision, which builds use so every
-	// host builds from the same commit. Empty when Dirty.
+	// host builds from the same commit. A directory that isn't a
+	// repository (a path: ref) has no Revision and is pinned by the hash
+	// of its content instead. Empty when Dirty.
 	Locked string `json:"locked,omitempty"`
 	// Path is the flake's source in the local store, for reading files
 	// that sit next to it (the vulnix whitelist).
@@ -156,8 +158,9 @@ type Inventory struct {
 // deploy the ref's current head, and status uses it so drift is measured
 // against that head rather than a stale one.
 // Evaluating the fleet means evaluating every host's NixOS configuration,
-// which takes seconds, so the result is cached by locked URL; a dirty tree
-// is never cached. Loads of the same locked URL running at once in this
+// which takes seconds, so the result is cached by locked URL: the ref at
+// its commit, or for a directory that isn't a repository (a path: ref) at
+// the hash of its content. A dirty tree is never cached. Loads of the same locked URL running at once in this
 // process share one evaluation: the first evaluates, the others wait for it
 // and read the cache. Each still asks Nix for the ref's revision itself.
 // The last fleet loaded for ref is also kept, for LoadLast.
@@ -207,6 +210,11 @@ func Load(ctx context.Context, run execx.Runner, ref string, refresh bool) (*Inv
 		inv.Flake.Locked = locked
 	case meta.DirtyRevision != "":
 		inv.Flake.Revision, inv.Flake.Dirty = strings.TrimSuffix(meta.DirtyRevision, "-dirty"), true
+	case pinnedByContent(meta.URL):
+		// No commit, but Nix pins the directory to what is in it now and
+		// refuses the URL once that changes, so it is as good a key.
+		locked = meta.URL
+		inv.Flake.Locked = locked
 	}
 
 	out, hosts, err := readFleet(ctx, run, ref, locked)
@@ -220,6 +228,13 @@ func Load(ctx context.Context, run execx.Runner, ref string, refresh bool) (*Inv
 		}
 	}
 	return inv, nil
+}
+
+// pinnedByContent reports whether a URL from `nix flake metadata` names
+// its source by content hash, as a path: flake's does.
+func pinnedByContent(locked string) bool {
+	u, err := url.Parse(locked)
+	return err == nil && u.Query().Has("narHash")
 }
 
 // evalLocks holds a *sync.Mutex per locked URL whose fleet is being read.
