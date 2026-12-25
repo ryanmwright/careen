@@ -143,6 +143,35 @@ func TestLoadDirtyFlakeIsNotCached(t *testing.T) {
 	}
 }
 
+// A directory that isn't a repository has no commit; Nix pins it by the
+// hash of its content, and that is what careen evaluates, caches and builds.
+func TestLoadPathFlakeIsCachedByContent(t *testing.T) {
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	const one = "path:/src/fleet?lastModified=1700000000&narHash=sha256-AAAA"
+	const two = "path:/src/fleet?lastModified=1700000100&narHash=sha256-BBBB"
+	f := &fake{eval: fleetJSON, meta: `{"url":"` + one + `","original":{"type":"path"}}`}
+	for range 2 {
+		inv, err := Load(context.Background(), f.run, "path:/src/fleet", true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if inv.Flake.Locked != one || inv.Flake.Dirty || inv.Flake.Revision != "" || inv.Flake.BuildRef() != one {
+			t.Errorf("flake = %+v", inv.Flake)
+		}
+	}
+	if last, ok := LoadLast("path:/src/fleet"); !ok || len(last.Hosts) != 3 {
+		t.Errorf("LoadLast = %+v, %v", last, ok)
+	}
+	// Changed content is another URL, so it is evaluated again.
+	f.meta = `{"url":"` + two + `","original":{"type":"path"}}`
+	if _, err := Load(context.Background(), f.run, "path:/src/fleet", true); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(f.evalRefs, []string{one + "#fleet", two + "#fleet"}) {
+		t.Errorf("evals = %v", f.evalRefs)
+	}
+}
+
 func TestLoadErrors(t *testing.T) {
 	t.Setenv("XDG_CACHE_HOME", t.TempDir())
 	ctx := context.Background()
