@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"os"
 	"os/exec"
 	"strings"
 )
@@ -15,8 +16,20 @@ type Runner func(ctx context.Context, name string, args ...string) ([]byte, erro
 // Run is the default Runner. Its errors carry the end of the command's
 // stderr.
 func Run(ctx context.Context, name string, args ...string) ([]byte, error) {
+	return output(exec.CommandContext(ctx, name, args...), name)
+}
+
+// RunEnv is Run with env ("NAME=value") added to the environment.
+func RunEnv(env ...string) Runner {
+	return func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		cmd := exec.CommandContext(ctx, name, args...)
+		cmd.Env = append(os.Environ(), env...)
+		return output(cmd, name)
+	}
+}
+
+func output(cmd *exec.Cmd, name string) ([]byte, error) {
 	var stderr bytes.Buffer
-	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()
 	if err != nil {

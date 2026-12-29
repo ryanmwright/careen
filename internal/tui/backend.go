@@ -68,6 +68,13 @@ type Backend interface {
 	ScanKey(ctx context.Context, address string) (string, error)
 	// PlanDeployWorktree plans deploying host from the checkout as it is.
 	PlanDeployWorktree(ctx context.Context, host, as string) (*actions.DeployPlan, error)
+	// LockedInputs is the flake's own inputs, as the checkout locks them.
+	LockedInputs() ([]actions.LockedInput, error)
+	// PlanUpdate updates inputs (none means all) without changing the
+	// checkout; progress may be called from other goroutines.
+	PlanUpdate(ctx context.Context, inputs []string, progress func(host, step, msg string)) (*actions.UpdatePlan, error)
+	// Update commits the plan's flake.lock and, if push is set, pushes it.
+	Update(ctx context.Context, p *actions.UpdatePlan, push bool, sink func(contract.Event)) (actions.UpdateDone, error)
 	// GitDiff is the command that shows the checkout's uncommitted changes.
 	GitDiff() *exec.Cmd
 }
@@ -300,6 +307,30 @@ func (r real) PlanDeployWorktree(ctx context.Context, host, as string) (*actions
 	o := r.o.Deploy
 	o.AllowDirty, o.As, o.Reboot = true, as, ""
 	return actions.PlanDeploy(inv, inventory.Selector{Only: []string{host}}, o)
+}
+
+func (r real) LockedInputs() ([]actions.LockedInput, error) {
+	dir, err := repo.Find(r.o.Repo)
+	if err != nil {
+		return nil, err
+	}
+	return actions.LockedInputs(dir)
+}
+
+// noPrompt runs commands with git's password prompt off, which would draw
+// over the TUI: git fails instead.
+var noPrompt = execx.RunEnv("GIT_TERMINAL_PROMPT=0")
+
+func (r real) PlanUpdate(ctx context.Context, inputs []string, progress func(host, step, msg string)) (*actions.UpdatePlan, error) {
+	dir, err := repo.Find(r.o.Repo)
+	if err != nil {
+		return nil, err
+	}
+	return actions.PlanUpdate(ctx, noPrompt, dir, r.o.Flake, actions.UpdateOptions{Inputs: inputs, Parallel: r.o.Deploy.Parallel}, progress)
+}
+
+func (r real) Update(ctx context.Context, p *actions.UpdatePlan, push bool, sink func(contract.Event)) (actions.UpdateDone, error) {
+	return actions.Update(ctx, contract.NewSinkEmitter(eventsSchema, sink), noPrompt, p, push)
 }
 
 func (r real) GitDiff() *exec.Cmd {

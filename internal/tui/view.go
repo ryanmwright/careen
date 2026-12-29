@@ -52,6 +52,8 @@ func (m Model) render() string {
 		lines = m.secretsView()
 	case modeAdd:
 		lines = m.wizardView()
+	case modeUpdate:
+		lines = m.updateView()
 	default:
 		lines = m.mainView()
 	}
@@ -77,7 +79,7 @@ func (m Model) mainView() []string {
 	var bottom []string
 	switch m.mode {
 	case modeConfirm:
-		bottom = m.confirmView()
+		bottom = m.confirmView(m.height - len(lines) - 1)
 	case modeInput:
 		bottom = m.inputView()
 	case modeAsk:
@@ -300,14 +302,21 @@ func eventLine(ev contract.Event) string {
 	return line
 }
 
-func (m Model) confirmView() []string {
+// confirmView is the dialog before an action; room is the lines left for it.
+func (m Model) confirmView(room int) []string {
 	c := m.confirm
 	lines := []string{""}
 	switch {
+	case c.planning && c.kind == actUpdate:
+		return append(append(lines, styleSection.Render("UPDATE flake.lock")), m.updatePlanningLines()...)
 	case c.planning:
 		return append(lines, styleSection.Render(strings.ToUpper(c.kind.String())), "planning…")
 	case c.err != nil:
-		return append(lines, styleSection.Render(strings.ToUpper(c.kind.String())), styleErr.Render(c.err.Error()), "", styleKey.Render("esc")+" close")
+		lines = append(lines, styleSection.Render(strings.ToUpper(c.kind.String())))
+		for _, l := range wrapLines(c.err.Error(), m.width, 6) {
+			lines = append(lines, styleErr.Render(l))
+		}
+		return append(lines, "", styleKey.Render("esc")+" close")
 	}
 	switch c.kind {
 	case actDeploy:
@@ -349,6 +358,8 @@ func (m Model) confirmView() []string {
 	case actUnset:
 		lines = append(lines, styleSection.Render("REMOVE SECRET"), "Remove "+c.secret+" from "+c.only[0]+"'s "+c.file+".",
 			"", styleKey.Render("y")+" remove   "+styleKey.Render("esc")+" cancel")
+	case actUpdate:
+		lines = append(lines, updatePlanLines(c.upPlan, room)...)
 	case actRollback:
 		lines = append(lines, styleSection.Render("ROLLBACK"),
 			"Switch "+c.host.Name+" back to its previous system generation, then check its health.",
@@ -460,7 +471,7 @@ func (m Model) logsView() []string {
 }
 
 func (m Model) footer() string {
-	keys := []string{"space mark", "d deploy", "r reboot", "b rollback", "G gc", "x exec", "v vulns", "+ add", "K keys", "S secrets", "l logs", "s ssh", "? help", "q quit"}
+	keys := []string{"space mark", "d deploy", "r reboot", "b rollback", "G gc", "x exec", "v vulns", "U update", "+ add", "K keys", "S secrets", "l logs", "s ssh", "? help", "q quit"}
 	return styleFaint.Render(strings.Join(keys, "   "))
 }
 
@@ -479,6 +490,7 @@ func helpView() []string {
 		{"x", "run a shell command on the hosts; tab in the prompt runs it as root"},
 		{"o", "show the last exec's output again"},
 		{"v", "scan the hosts for known CVEs with vulnix (cached per system); r rescans"},
+		{"U", "update flake.lock: pick inputs or take all, then commit and push it (careen update)"},
 		{"+", "add a host: module, sops entries, secrets dir, host key (careen add)"},
 		{"K", "sops keys: recorded vs live, files not re-keyed; register and re-key"},
 		{"S", "secrets by host (names only): edit, add, change, remove, re-key"},

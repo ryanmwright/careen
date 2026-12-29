@@ -44,6 +44,7 @@ const (
 	modeSecrets // secrets by host
 	modeAdd     // the add-host wizard
 	modeAsk     // a running action asks what to do
+	modeUpdate  // picking the flake inputs to update
 )
 
 type actionKind int
@@ -58,10 +59,11 @@ const (
 	actRekey
 	actUnset // remove a secret
 	actAdd
+	actUpdate // flake.lock
 )
 
 func (k actionKind) String() string {
-	return [...]string{"", "deploy", "reboot", "rollback", "gc", "exec", "key registration", "re-key", "secret removal", "add"}[k]
+	return [...]string{"", "deploy", "reboot", "rollback", "gc", "exec", "key registration", "re-key", "secret removal", "add", "update"}[k]
 }
 
 // confirmation is the dialog before an action.
@@ -76,6 +78,8 @@ type confirmation struct {
 	rbPlan   *actions.RebootPlan
 	gcPlan   *actions.GCPlan
 	execPlan *actions.ExecPlan
+	upPlan   *actions.UpdatePlan
+	noPush   bool   // update: only commit
 	command  string // exec
 	sudo     bool   // exec
 	replace  bool   // register: overwrite a drifted key
@@ -140,6 +144,7 @@ type Model struct {
 	logs    logView
 	extra   extraState
 	onboard onboardState
+	update  updateState
 	ask     *pendingAsk
 
 	width, height int
@@ -464,6 +469,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	if nm, cmd, ok := m.updateOnboard(msg); ok {
 		return nm, cmd
 	}
+	if nm, cmd, ok := m.updateUpdate(msg); ok {
+		return nm, cmd
+	}
 	if nm, cmd, ok := m.updateExtra(msg); ok {
 		return nm, cmd
 	}
@@ -572,6 +580,8 @@ func (m Model) key(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m.wizardKey(msg)
 	case modeAsk:
 		return m.askKey(k)
+	case modeUpdate:
+		return m.updateKey(k)
 	}
 
 	m.flash = ""
@@ -628,13 +638,16 @@ func (m Model) key(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		if !m.refreshing() {
 			return m, m.refresh()
 		}
-	case "d", "r", "b", "G", "x":
+	case "d", "r", "b", "G", "x", "U":
 		if m.running {
 			m.setFlash("a "+m.runKind.String()+" is running; wait for it to finish", true)
 			return m, nil
 		}
 		if k == "x" {
 			return m.openInput()
+		}
+		if k == "U" {
+			return m.openUpdate()
 		}
 		return m.openConfirm(map[string]actionKind{"d": actDeploy, "r": actReboot, "b": actRollback, "G": actGC}[k])
 	case "v":
@@ -733,6 +746,7 @@ func (m Model) confirmKey(k string) (tea.Model, tea.Cmd) {
 	c := &m.confirm
 	switch k {
 	case "esc", "q":
+		m.stopUpdatePlan()
 		m.mode = c.returnMode
 		if m.mode == modeConfirm {
 			m.mode = modeNormal
@@ -761,9 +775,21 @@ func (m Model) confirmKey(k string) (tea.Model, tea.Cmd) {
 			}
 		}
 		return m, nil
+	case "c":
+		if c.kind != actUpdate || c.planning || c.err != nil || len(c.upPlan.Changes) == 0 {
+			return m, nil
+		}
+		c.noPush = true
+		return m.start()
 	case "y":
 		if c.planning || c.err != nil {
 			return m, nil
+		}
+		if c.kind == actUpdate {
+			if len(c.upPlan.Changes) == 0 {
+				return m, nil
+			}
+			return m.start()
 		}
 		// Fleet actions need at least one host to act on; the checkout
 		// actions (keys, secrets, add) name theirs in only.
@@ -870,6 +896,10 @@ func (m Model) start() (tea.Model, tea.Cmd) {
 		case actUnset:
 			err = be.UnsetSecret(ctx, c.only[0], c.file, c.secret)
 			summary = c.secret + " removed from " + c.only[0] + "'s secrets"
+		case actUpdate:
+			var done actions.UpdateDone
+			done, err = be.Update(ctx, c.upPlan, !c.noPush, sink)
+			summary = updateSummary(done)
 		case actAdd:
 			st, err := be.Add(ctx, c.vars, sink)
 			summary = c.vars.Name + " onboarded; review the diff and commit"

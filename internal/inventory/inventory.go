@@ -165,58 +165,11 @@ type Inventory struct {
 // and read the cache. Each still asks Nix for the ref's revision itself.
 // The last fleet loaded for ref is also kept, for LoadLast.
 func Load(ctx context.Context, run execx.Runner, ref string, refresh bool) (*Inventory, error) {
-	if ref == "" {
-		return nil, contract.Usage("no flake given: pass --flake or set CAREEN_FLAKE")
-	}
-
-	metaArgs := []string{"flake", "metadata", "--json"}
-	if refresh {
-		metaArgs = append(metaArgs, "--refresh")
-	}
-	metaOut, err := run(ctx, "nix", append(metaArgs, ref)...)
+	flake, err := Resolve(ctx, run, ref, refresh)
 	if err != nil {
-		return nil, contract.Failed("inventory", "reading flake metadata for %s: %v", ref, err)
+		return nil, err
 	}
-	var meta struct {
-		URL           string `json:"url"` // locked when the tree is clean
-		Path          string `json:"path"`
-		Revision      string `json:"revision"`
-		DirtyRevision string `json:"dirtyRevision"`
-		Original      struct {
-			Type string `json:"type"`
-			URL  string `json:"url"`
-			Ref  string `json:"ref"`
-		} `json:"original"`
-		Locked struct {
-			Ref string `json:"ref"`
-		} `json:"locked"`
-	}
-	if err := json.Unmarshal(metaOut, &meta); err != nil {
-		return nil, contract.Failed("inventory", "parsing flake metadata for %s: %v", ref, err)
-	}
-	inv := &Inventory{Flake: Flake{Ref: ref, Path: meta.Path}}
-	switch meta.Original.Type {
-	case "github", "gitlab", "sourcehut":
-		inv.Flake.Remote = true
-	case "git":
-		inv.Flake.Remote = !strings.HasPrefix(meta.Original.URL, "file:")
-	}
-	inv.Flake.Branch = strings.TrimPrefix(cmp.Or(meta.Original.Ref, meta.Locked.Ref), "refs/heads/")
-	locked := ""
-	switch {
-	case meta.Revision != "":
-		inv.Flake.Revision = meta.Revision
-		locked = meta.URL
-		inv.Flake.Locked = locked
-	case meta.DirtyRevision != "":
-		inv.Flake.Revision, inv.Flake.Dirty = strings.TrimSuffix(meta.DirtyRevision, "-dirty"), true
-	case pinnedByContent(meta.URL):
-		// No commit, but Nix pins the directory to what is in it now and
-		// refuses the URL once that changes, so it is as good a key.
-		locked = meta.URL
-		inv.Flake.Locked = locked
-	}
-
+	inv, locked := &Inventory{Flake: flake}, flake.Locked
 	out, hosts, err := readFleet(ctx, run, ref, locked)
 	if err != nil {
 		return nil, err
@@ -235,6 +188,60 @@ func Load(ctx context.Context, run execx.Runner, ref string, refresh bool) (*Inv
 func pinnedByContent(locked string) bool {
 	u, err := url.Parse(locked)
 	return err == nil && u.Query().Has("narHash")
+}
+
+// Resolve asks Nix which commit ref is at, without evaluating the flake.
+// refresh is as for Load.
+func Resolve(ctx context.Context, run execx.Runner, ref string, refresh bool) (Flake, error) {
+	if ref == "" {
+		return Flake{}, contract.Usage("no flake given: pass --flake or set CAREEN_FLAKE")
+	}
+
+	metaArgs := []string{"flake", "metadata", "--json"}
+	if refresh {
+		metaArgs = append(metaArgs, "--refresh")
+	}
+	metaOut, err := run(ctx, "nix", append(metaArgs, ref)...)
+	if err != nil {
+		return Flake{}, contract.Failed("inventory", "reading flake metadata for %s: %v", ref, err)
+	}
+	var meta struct {
+		URL           string `json:"url"` // locked when the tree is clean
+		Path          string `json:"path"`
+		Revision      string `json:"revision"`
+		DirtyRevision string `json:"dirtyRevision"`
+		Original      struct {
+			Type string `json:"type"`
+			URL  string `json:"url"`
+			Ref  string `json:"ref"`
+		} `json:"original"`
+		Locked struct {
+			Ref string `json:"ref"`
+		} `json:"locked"`
+	}
+	if err := json.Unmarshal(metaOut, &meta); err != nil {
+		return Flake{}, contract.Failed("inventory", "parsing flake metadata for %s: %v", ref, err)
+	}
+	f := Flake{Ref: ref, Path: meta.Path}
+	switch meta.Original.Type {
+	case "github", "gitlab", "sourcehut":
+		f.Remote = true
+	case "git":
+		f.Remote = !strings.HasPrefix(meta.Original.URL, "file:")
+	}
+	f.Branch = strings.TrimPrefix(cmp.Or(meta.Original.Ref, meta.Locked.Ref), "refs/heads/")
+	switch {
+	case meta.Revision != "":
+		f.Revision = meta.Revision
+		f.Locked = meta.URL
+	case meta.DirtyRevision != "":
+		f.Revision, f.Dirty = strings.TrimSuffix(meta.DirtyRevision, "-dirty"), true
+	case pinnedByContent(meta.URL):
+		// No commit, but Nix pins the directory to what is in it now and
+		// refuses the URL once that changes, so it is as good a key.
+		f.Locked = meta.URL
+	}
+	return f, nil
 }
 
 // evalLocks holds a *sync.Mutex per locked URL whose fleet is being read.

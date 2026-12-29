@@ -38,6 +38,8 @@ type fakeBackend struct {
 	release  chan struct{} // Deploy waits on it, when set
 	execs    []string
 	cached   *vulns.Report
+	upPlan   *actions.UpdatePlan // what PlanUpdate returns, or waits to be cancelled if nil
+	updates  []string            // inputs planned, then whether pushed
 }
 
 func newFake() *fakeBackend {

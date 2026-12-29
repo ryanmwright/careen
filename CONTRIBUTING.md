@@ -22,6 +22,7 @@ a follow-up. A pull request that changes what careen does updates the pages that
 | Reboot reasons or policy | `docs/concepts/reboot-policy.md` and `docs/guides/reboots.md`. |
 | Reboot hooks, ordering or timeout answers | `docs/guides/reboots.md` (Rolling reboots), `docs/reference/inventory-fields.md`, and `docs/guides/tui.md` for the prompt. |
 | Deploy, health checks or rollback | `docs/guides/deploy-and-rollback.md`. |
+| Updating `flake.lock` | `docs/guides/updating.md`. |
 | Onboarding, keys or secrets | `docs/guides/onboarding.md`. |
 | Provisioning | `docs/guides/provisioning-proxmox.md`. |
 | TUI keys | `docs/guides/tui.md`. |

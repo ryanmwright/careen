@@ -39,12 +39,29 @@ hosts already known are still probed.
 | ++x++ | Run a shell command on the hosts; ++tab++ in the prompt runs it as root |
 | ++o++ | Show the last exec's output again |
 | ++v++ | Scan the hosts for known CVEs with vulnix; ++r++ rescans |
+| ++shift+u++ | [Update `flake.lock`](#updating-the-flake): pick inputs or take them all, then commit and push it |
 | ++plus++ | Add a host: a form, a preview of the files and the `.sops.yaml` diff, then the steps |
 | ++shift+k++ | sops keys: recorded vs live, files not re-keyed; register and re-key |
 | ++shift+s++ | Secrets by host (names only): edit, add, change, remove, re-key |
 | ++g++ | Refresh now |
 | ++question++ | Help |
 | ++q++ | Quit |
+
+## Updating the flake
+
+++shift+u++ lists the flake's inputs and how old each one's pin is. ++space++ picks inputs to update;
+with none picked, ++enter++ updates them all. careen then updates the lock and evaluates every
+host with it, and shows what changed:
+
+| Key | Action |
+| --- | --- |
+| ++y++ | Commit `flake.lock` and push it |
+| ++c++ | Only commit it |
+| ++esc++ | Cancel (also while hosts are still being evaluated); the checkout stays as it was |
+
+After the push the table refreshes against the new commit. Nothing is deployed until you press
+++d++. This is [`careen update`](updating.md), with the same checks. git can't ask for a password
+here, so pushing needs an SSH key or a credential helper.
 
 ## When a reboot needs an answer
 

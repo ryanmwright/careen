@@ -5,7 +5,7 @@
 | Variable | Used for |
 | --- | --- |
 | `CAREEN_FLAKE` | The flake that defines the fleet; the default for `--flake`. Any flake reference: `git+ssh://...`, `github:...`, a path. |
-| `CAREEN_REPO` | A writable checkout of the flake, for `add`, `keys` and `secrets`; the default for `--repo`. Without either, careen looks for a `flake.nix` in the current directory and its parents. A leading `~/` is your home directory. |
+| `CAREEN_REPO` | A writable checkout of the flake, for `add`, `keys`, `secrets` and `update`; the default for `--repo`. Without either, careen looks for a `flake.nix` in the current directory and its parents. A leading `~/` is your home directory. |
 | `EDITOR` | The editor `careen secrets edit` opens through sops. |
 | `SOPS_AGE_KEY`, `SOPS_AGE_KEY_FILE` | The age identities sops uses; careen checks age master keys against them (and `~/.config/sops/age/keys.txt`). |
 | `SHELL` | The shell the TUI returns to after ++s++ (ssh). |
@@ -31,6 +31,7 @@ it provisions.
 | The `fleet` output | every command; see [Inventory fields](inventory-fields.md) |
 | The `careen` output | `add`, `keys`, `secrets`; see [Flake settings](../concepts/flake-settings.md) |
 | The `pve` output and `pve-tofu`, `opentofu` packages | `up`, `down`, `vm`, `template`, Proxmox reboots; see [Provisioning on Proxmox](../guides/provisioning-proxmox.md) |
+| `flake.lock` | `update`, which also commits it |
 | `vulnix-whitelist.toml` at the root | `vulns` |
 | `.sops.yaml` (the `sopsConfig` setting) | `add`, `keys`, `secrets`, `doctor` |
 
@@ -42,6 +43,7 @@ them.
 | Tool | Where | Needed for |
 | --- | --- | --- |
 | `nix` | where careen runs | everything |
+| `git` | where careen runs | `update`, and comparing your checkout with the flake |
 | `ssh` | where careen runs | everything that touches a host |
 | `sops` | where careen runs | `add`, `keys`, `secrets`, the Proxmox API token |
 | `gpg` | where careen runs | PGP master keys |
