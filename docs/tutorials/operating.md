@@ -20,7 +20,7 @@ the tools it drives:
   ];
   environment.variables = {
     CAREEN_FLAKE = "git+ssh://git@example.com/me/fleet.git";
-    CAREEN_REPO = "~/fleet";   # a writable checkout, for add, keys and secrets
+    CAREEN_REPO = "~/fleet";   # a writable checkout, for add, keys, secrets and update
   };
 }
 ```
@@ -57,7 +57,7 @@ Update nixpkgs, deploy everywhere, and reboot only what needs it, one host at a 
 host's hooks:
 
 ```console
-$ nix flake update && git commit -qam "flake.lock: update" && git push
+$ careen update                 # flake.lock: update, check, commit, push
 $ careen deploy --all --reboot
 $ careen vulns                  # what's still known-vulnerable
 $ careen gc --all --older-than 30d

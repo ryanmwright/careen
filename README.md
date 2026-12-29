@@ -19,7 +19,7 @@ $ careen up --tag cluster            # create Proxmox VMs, install their keys, d
 $ careen tui                         # all of it, interactively
 ```
 
-- **Fleet operations:** `status`, `deploy`, `reboot`, `rollback`, `logs`, `gc`, `exec`, `vulns`
+- **Fleet operations:** `status`, `deploy`, `reboot`, `rollback`, `logs`, `gc`, `exec`, `vulns`, `update`
 - **Onboarding and sops:** `add`, `keys`, `secrets`, `doctor`
 - **Provisioning:** `up`, `down`, `vm`, `template` (Proxmox, through OpenTofu)
 - **Scripting:** versioned `--json` output and event streams; a TUI over all of it

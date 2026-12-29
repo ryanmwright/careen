@@ -1,6 +1,7 @@
 // Package repo is the writable checkout of the flake that onboarding and
 // key management change, and the settings the flake gives careen in its
-// `careen` output. careen never commits: changes are left for review.
+// `careen` output. These changes are never committed, but left for review;
+// only `careen update` commits, and only flake.lock (actions.Update).
 package repo
 
 import (

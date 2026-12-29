@@ -94,6 +94,7 @@ nav:
       - concepts/drift-and-revisions.md
       - concepts/reboot-policy.md
   - Guides:
+      - guides/updating.md
       - guides/deploy-and-rollback.md
       - guides/reboots.md
       - guides/day-2.md

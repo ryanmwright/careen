@@ -33,6 +33,7 @@ Printed by an action with `--plan --json`, and as the `data` of its `started` ev
 | `careen.reboot.plan/v1` | `careen reboot` | Hosts in reboot order with their reasons and whether each is rebooted or skipped (and why). |
 | `careen.gc.plan/v1` | `careen gc` | The hosts and the age limit. |
 | `careen.exec.plan/v1` | `careen exec` | The hosts and the command. |
+| `careen.update.plan/v1` | `careen update` | The checkout, its branch and head, where the commit will be pushed (`pushTo`), each input that changes (`from`, `to`) and the hosts checked with the new lock. |
 | `careen.up.plan/v1` | `careen up` | Per host: its provisioner, the machine change (create, update, no-op) and the steps left. |
 | `careen.down.plan/v1` | `careen down` | The machines to destroy. |
 | `careen.vm.plan/v1` | `careen vm plan`, `vm apply` | Per host: the machine change OpenTofu would make. |
@@ -98,6 +99,11 @@ Each host in a `careen.reboot.plan/v1` (and in a reboot's `done` event, and a de
 | `manual` | What's left to do by hand, e.g. the `post` command after an aborted `pre`. |
 
 The plan's `noHooks` is set when `--no-hooks` turns the hooks off.
+
+## Update results
+
+The `done` event of `careen update` carries `commit`, `pushed` and `changes`. When every input is
+already at its latest version, `commit` is empty and `changes` is `[]`.
 
 ## Deploy results
 

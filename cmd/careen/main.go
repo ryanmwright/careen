@@ -77,7 +77,7 @@ func newRootCmd(g *globalFlags) *cobra.Command {
 
 	pf := root.PersistentFlags()
 	pf.StringVar(&g.flake, "flake", os.Getenv("CAREEN_FLAKE"), "flake that defines the fleet ($CAREEN_FLAKE)")
-	pf.StringVar(&g.repo, "repo", os.Getenv("CAREEN_REPO"), "writable checkout of the flake, for add, keys and secrets ($CAREEN_REPO)")
+	pf.StringVar(&g.repo, "repo", os.Getenv("CAREEN_REPO"), "writable checkout of the flake, for add, keys, secrets and update ($CAREEN_REPO)")
 	pf.BoolVar(&g.json, "json", false, "print JSON for scripts")
 	pf.StringSliceVar(&g.only, "only", nil, "only these hosts (comma-separated)")
 	pf.StringSliceVar(&g.except, "except", nil, "skip these hosts (comma-separated)")
@@ -93,6 +93,7 @@ func newRootCmd(g *globalFlags) *cobra.Command {
 		newGCCmd(g),
 		newExecCmd(g),
 		newVulnsCmd(g),
+		newUpdateCmd(g),
 		newUpCmd(g),
 		newDownCmd(g),
 		newVMCmd(g),

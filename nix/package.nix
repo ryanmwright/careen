@@ -1,6 +1,7 @@
 {
   lib,
   buildGoModule,
+  gitMinimal,
   version ? "dev",
 }:
 
@@ -19,6 +20,8 @@ buildGoModule {
       ../docs
     ];
   };
+
+  nativeCheckInputs = [ gitMinimal ]; # the update tests commit and push
 
   # Static, so the binary can be copied to another host while developing.
   env.CGO_ENABLED = 0;
